@@ -1,6 +1,7 @@
 export { redux } from './middleware/redux.ts'
 export {
   devtools,
+  sanitizeDevtoolsSnapshot,
   type DevtoolsOptions,
   type NamedSet,
 } from './middleware/devtools.ts'

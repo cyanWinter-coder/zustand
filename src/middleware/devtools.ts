@@ -234,6 +234,251 @@ function findCallerName(stack: string | undefined) {
   )
 }
 
+// ---------------------------------------------------------------------------
+// Bounded, redacted snapshots for the DevTools extension
+// ---------------------------------------------------------------------------
+//
+// The extension serializes the action and state snapshots it receives before
+// keeping them in the history. A single value it cannot serialize (a circular
+// reference, a BigInt, a function, ...) can make that serialization fail and
+// the monitor drop the history entry — and, depending on the connector, the
+// whole history. The action reported with every change is therefore replaced
+// by a bounded, JSON-safe copy: non-serializable leaves become readable
+// markers and deep/wide/oversized structures are truncated. The live state
+// keeps being forwarded as-is (zustand stores commonly keep action functions
+// in state, which the extension's serializer already handles); if delivering
+// it ever fails, a fully sanitized state snapshot and finally the readable
+// action name are used as fallbacks. Neither the original action nor the store
+// state is ever mutated.
+
+const SNAPSHOT_MAX_DEPTH = 10
+const SNAPSHOT_MAX_STRING_LENGTH = 500
+const SNAPSHOT_MAX_ENTRIES = 100
+const SNAPSHOT_MAX_NODES = 2000
+const SNAPSHOT_OVERFLOW_KEY = '__zustandDevtoolsTruncated__'
+
+const SNAPSHOT_CIRCULAR_MARKER = '[Circular]'
+const SNAPSHOT_DEPTH_MARKER = '[Snapshot: maximum depth reached]'
+const SNAPSHOT_BUDGET_MARKER = '[Snapshot: size limit reached]'
+
+type SnapshotSanitizeContext = {
+  seen: WeakSet<object>
+  depth: number
+  budget: number
+}
+
+function truncateSnapshotString(value: string): string {
+  if (value.length <= SNAPSHOT_MAX_STRING_LENGTH) return value
+  return (
+    value.slice(0, SNAPSHOT_MAX_STRING_LENGTH) +
+    `…[truncated ${value.length - SNAPSHOT_MAX_STRING_LENGTH} chars]`
+  )
+}
+
+/**
+ * Returns a bounded, JSON-serializable copy of `value`. Values that cannot be
+ * represented in JSON (functions, symbols, BigInts, circular references, ...)
+ * are replaced with readable markers, and the traversal is capped in depth,
+ * breadth and total node count. This function never throws.
+ */
+export function sanitizeDevtoolsSnapshot(value: unknown): unknown {
+  return sanitizeSnapshotValue(value, {
+    seen: new WeakSet<object>(),
+    depth: 0,
+    budget: SNAPSHOT_MAX_NODES,
+  })
+}
+
+function sanitizeSnapshotValue(
+  value: unknown,
+  ctx: SnapshotSanitizeContext,
+): unknown {
+  if (ctx.budget <= 0) return SNAPSHOT_BUDGET_MARKER
+  ctx.budget -= 1
+
+  if (value === null) return null
+
+  switch (typeof value) {
+    case 'string':
+      return truncateSnapshotString(value)
+    case 'number':
+      // JSON turns NaN/Infinity into `null`; produce that directly.
+      return Number.isFinite(value) ? value : null
+    case 'boolean':
+      return value
+    case 'undefined':
+      return undefined
+    case 'bigint':
+      return truncateSnapshotString(`[BigInt: ${value.toString()}]`)
+    case 'function': {
+      const functionName = (value as (...args: unknown[]) => unknown).name
+      return `[Function${functionName ? `: ${functionName}` : ''}]`
+    }
+    case 'symbol':
+      return `[Symbol${value.description ? `: ${value.description}` : ''}]`
+    case 'object':
+      break
+    default:
+      return String(value)
+  }
+
+  const object = value as object
+
+  if (ctx.depth >= SNAPSHOT_MAX_DEPTH) {
+    return Array.isArray(object)
+      ? '[Array: maximum depth reached]'
+      : SNAPSHOT_DEPTH_MARKER
+  }
+
+  if (object instanceof Date) {
+    try {
+      return truncateSnapshotString(object.toISOString())
+    } catch {
+      return '[Invalid Date]'
+    }
+  }
+
+  if (object instanceof RegExp) {
+    return truncateSnapshotString(`[RegExp: ${object.toString()}]`)
+  }
+
+  if (object instanceof Error) {
+    return {
+      name: object.name,
+      message: truncateSnapshotString(object.message),
+    }
+  }
+
+  if (object instanceof Map) {
+    return sanitizeSnapshotValue(Array.from(object.entries()), ctx)
+  }
+
+  if (object instanceof Set) {
+    return sanitizeSnapshotValue(Array.from(object.values()), ctx)
+  }
+
+  const toJSON = (object as { toJSON?: () => unknown }).toJSON
+  if (typeof toJSON === 'function') {
+    try {
+      return sanitizeSnapshotValue(toJSON.call(object), ctx)
+    } catch {
+      return '[Object: unreadable toJSON]'
+    }
+  }
+
+  if (ctx.seen.has(object)) return SNAPSHOT_CIRCULAR_MARKER
+  ctx.seen.add(object)
+  try {
+    return sanitizeContainer(object, ctx)
+  } finally {
+    ctx.seen.delete(object)
+  }
+}
+
+function sanitizeContainer(
+  object: object,
+  ctx: SnapshotSanitizeContext,
+): unknown {
+  if (Array.isArray(object)) {
+    const array = object as unknown[]
+    const result: unknown[] = []
+    const limit = Math.min(array.length, SNAPSHOT_MAX_ENTRIES)
+    for (let index = 0; index < limit; index += 1) {
+      ctx.depth += 1
+      try {
+        result.push(sanitizeSnapshotValue(array[index], ctx))
+      } finally {
+        ctx.depth -= 1
+      }
+    }
+    if (array.length > SNAPSHOT_MAX_ENTRIES) {
+      result.push(`[+${array.length - SNAPSHOT_MAX_ENTRIES} more items]`)
+    }
+    return result
+  }
+
+  let keys: string[]
+  try {
+    keys = Object.keys(object)
+  } catch {
+    return '[Object: unreadable keys]'
+  }
+
+  const result: Record<string, unknown> = {}
+  const limit = Math.min(keys.length, SNAPSHOT_MAX_ENTRIES)
+  for (let index = 0; index < limit; index += 1) {
+    const key = keys[index] as string
+    let propertyValue: unknown
+    try {
+      // A getter can throw; keep the snapshot readable instead of failing.
+      propertyValue = (object as Record<string, unknown>)[key]
+    } catch (error) {
+      propertyValue = `[Unreadable property: ${(error as Error)?.message ?? 'error'}]`
+    }
+    ctx.depth += 1
+    try {
+      result[key] = sanitizeSnapshotValue(propertyValue, ctx)
+    } finally {
+      ctx.depth -= 1
+    }
+  }
+  if (keys.length > SNAPSHOT_MAX_ENTRIES) {
+    result[SNAPSHOT_OVERFLOW_KEY] =
+      `[+${keys.length - SNAPSHOT_MAX_ENTRIES} more keys]`
+  }
+  return result
+}
+
+const readActionTypeName = (action: unknown): string => {
+  if (typeof action === 'string') return action
+  const type = (action as { type?: unknown } | null | undefined)?.type
+  return typeof type === 'string' && type !== '' ? type : 'anonymous'
+}
+
+// Sends a bounded sanitized action snapshot to the extension. The action is
+// always redacted and capped, because it is the history record that must stay
+// readable and serializable. The live state is forwarded as-is (the
+// long-standing contract: zustand stores keep action functions in state and the
+// extension's serializer handles them). If delivering that payload fails, the
+// state is also sent as a fully sanitized snapshot, and finally the readable
+// action name alone is kept so the entry survives instead of taking the whole
+// history down with it.
+const sendDevtoolsSnapshot = (
+  connection: Connection | undefined,
+  action: unknown,
+  state: unknown,
+): void => {
+  const actionType = readActionTypeName(action)
+  try {
+    const safeAction = sanitizeDevtoolsSnapshot(action) as Parameters<
+      Connection['send']
+    >[0]
+    try {
+      // The action is always a bounded, JSON-safe snapshot. The live state is
+      // forwarded as-is (the long-standing contract: zustand stores keep action
+      // functions in state and the extension's serializer handles them).
+      connection?.send(safeAction, state as Parameters<Connection['send']>[1])
+      return
+    } catch {
+      // Delivering the raw state failed (e.g. it holds something the connector
+      // cannot serialize): retry with a fully sanitized state snapshot.
+      connection?.send(
+        safeAction,
+        sanitizeDevtoolsSnapshot(state) as Parameters<Connection['send']>[1],
+      )
+    }
+  } catch {
+    // Building or delivering the snapshots failed altogether. Keep the readable
+    // action name so the entry still appears in the history.
+    try {
+      connection?.send({ type: actionType }, undefined)
+    } catch {
+      // The DevTools connection is broken; reporting must never break a store
+      // update.
+    }
+  }
+}
+
 const devtoolsImpl: DevtoolsImpl =
   (fn, devtoolsOptions = {}) =>
   (set, get, api) => {
@@ -264,9 +509,15 @@ const devtoolsImpl: DevtoolsImpl =
     let connection: Connection | undefined = undefined
 
     let isRecording = true
+    // Depth of DevTools-originated state applications (time-travel jumps,
+    // rollback/reset/commit, import and `__setState`). While it is positive,
+    // the wrapped `setState` must not report actions back to the extension:
+    // replaying history would otherwise record the replayed updates as new
+    // actions and append duplicates to the history.
+    let replayDepth = 0
     api.setState = ((state, replace, nameOrAction: Action) => {
       const r = set(state, replace as any)
-      if (!isRecording) return r
+      if (!isRecording || replayDepth > 0) return r
       const action: { type: string } =
         nameOrAction === undefined
           ? {
@@ -279,10 +530,11 @@ const devtoolsImpl: DevtoolsImpl =
             ? { type: nameOrAction }
             : nameOrAction
       if (store === undefined) {
-        connection?.send(action, get())
+        sendDevtoolsSnapshot(connection, action, get())
         return r
       }
-      connection?.send(
+      sendDevtoolsSnapshot(
+        connection,
         {
           ...action,
           type: `${store}/${action.type}`,
@@ -310,11 +562,18 @@ const devtoolsImpl: DevtoolsImpl =
       },
     }
 
+    // Applies a state coming from the DevTools (time travel, reset, import,
+    // `__setState`). The replay phase is marked for the whole synchronous
+    // application, so any `setState` it triggers — including re-entrant calls
+    // through the wrapped setter from subscribers — is not recorded as a new
+    // action. The marker is always released, even if the update throws.
     const setStateFromDevtools: StoreApi<S>['setState'] = (...a) => {
-      const originalIsRecording = isRecording
-      isRecording = false
-      set(...(a as Parameters<typeof set>))
-      isRecording = originalIsRecording
+      replayDepth += 1
+      try {
+        set(...(a as Parameters<typeof set>))
+      } finally {
+        replayDepth -= 1
+      }
     }
 
     const initialState = fn(api.setState, get, api)
