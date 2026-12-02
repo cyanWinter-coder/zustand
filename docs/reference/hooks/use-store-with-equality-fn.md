@@ -9,9 +9,9 @@ nav: 26
 `useStore`. However, it offers a way to define a custom equality check. This allows for more
 granular control over when components re-render, improving performance and responsiveness.
 
-> [!IMPORTANT]
-> In order to use `useStoreWithEqualityFn` from `zustand/traditional` you need to install
-> `use-sync-external-store` library due to `zustand/traditional` relies on `useSyncExternalStoreWithSelector`.
+> [!NOTE]
+> `useStoreWithEqualityFn` from `zustand/traditional` relies on React's built-in
+> `useSyncExternalStore`, so it requires React 18 or later. No additional library is needed.
 
 ```js
 const someState = useStoreWithEqualityFn(store, selectorFn, equalityFn)
