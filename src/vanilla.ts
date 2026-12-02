@@ -72,11 +72,26 @@ const createStoreImpl: CreateStoreImpl = (createState) => {
         : partial
     if (!Object.is(nextState, state)) {
       const previousState = state
+      // Commit the replacement atomically with a single reference swap before
+      // any listener runs, so every snapshot read (getState, selectors, ...)
+      // observes the fully applied new state rather than a half-updated one.
       state =
         (replace ?? (typeof nextState !== 'object' || nextState === null))
           ? (nextState as TState)
           : Object.assign({}, state, nextState)
-      listeners.forEach((listener) => listener(state, previousState))
+      // Notify over a snapshot of the listeners in subscription order. The
+      // snapshot keeps the notification order stable when listeners
+      // subscribe/unsubscribe (or synchronously setState) while dispatching.
+      // Each listener is isolated: a throwing listener is reported and skipped
+      // instead of aborting the remaining listeners.
+      const currentListeners = Array.from(listeners)
+      for (const listener of currentListeners) {
+        try {
+          listener(state, previousState)
+        } catch (error) {
+          console.error(error)
+        }
+      }
     }
   }
 
