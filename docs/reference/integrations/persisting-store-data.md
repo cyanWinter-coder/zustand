@@ -238,6 +238,18 @@ export const useBoundStore = create(
 )
 ```
 
+A migration is part of an atomic hydration transaction: the migration result
+is merged and the migrated snapshot is written back at the current `version`
+before the migrated state is published to the store (and before selector
+subscriptions are notified). If the migration throws/rejects or the write
+fails (for example a `QuotaExceededError` when the storage is full), the
+candidate state is not published, the previous snapshot stays in storage and
+the error is reported through the callback returned by
+[`onRehydrateStorage`](#onrehydratestorage); `hasHydrated()` remains `false`.
+The last successfully written snapshot is tracked as the persist baseline and
+is advanced only after a write settles successfully. Synchronous storage and
+migration still apply the whole transaction before `rehydrate()` returns.
+
 ### `merge`
 
 > Type: `(persistedState: Object, currentState: Object) => Object`

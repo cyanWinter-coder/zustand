@@ -141,6 +141,7 @@ type StorePersist<S, Ps, Pr> = S extends {
         onHydrate: (fn: PersistListener<T>) => () => void
         onFinishHydration: (fn: PersistListener<T>) => () => void
         getOptions: () => Partial<PersistOptions<T, Ps, Pr>>
+        getBaseline: () => StorageValue<Ps> | undefined
       }
     }
   : never
@@ -207,13 +208,40 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     )
   }
 
-  const setItem = () => {
-    const state = options.partialize({ ...get() })
-    return (storage as PersistStorage<S, unknown>).setItem(options.name, {
-      state,
+  // The last versioned snapshot known to have been written to storage
+  // successfully. It is committed only after a `setItem` result settles, so a
+  // failed migration or a storage quota error never makes the current
+  // in-memory state look like it was persisted.
+  let savedBaseline: StorageValue<S> | undefined
+
+  // Serialize the given state through `partialize` and write the versioned
+  // envelope to storage. The storage result is returned as-is (synchronous
+  // throws and promise-like results included) so the `setState` return-value
+  // contract from #3206 is preserved. The baseline advances only on success.
+  const writeSnapshot = (state: S): unknown => {
+    const envelope = {
+      state: options.partialize({ ...state }),
       version: options.version,
-    })
+    }
+    const result = (storage as PersistStorage<S, unknown>).setItem(
+      options.name,
+      envelope as StorageValue<S>,
+    )
+    const commitBaseline = () => {
+      savedBaseline = envelope as StorageValue<S>
+    }
+    if (isPromiseLike(result)) {
+      result.then(commitBaseline, () => {
+        // The previous baseline stays in place; the rejection is propagated
+        // through the hydration chain or returned to the `setState` caller.
+      })
+    } else {
+      commitBaseline()
+    }
+    return result
   }
+
+  const setItem = () => writeSnapshot(get())
 
   const savedSetState = api.setState
 
@@ -258,6 +286,10 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
     // bind is used to avoid `TypeError: Illegal invocation` error
     return toThenable(storage.getItem.bind(storage))(options.name)
       .then((deserializedStorageValue) => {
+        // Step 1 — resolve the hydration plan. A version mismatch runs the
+        // migration here, i.e. the migration fully settles before any state
+        // is published. A synchronous throw or a rejected thenable rejects the
+        // chain and is reported by the terminal error handler.
         if (deserializedStorageValue) {
           if (
             typeof deserializedStorageValue.version === 'number' &&
@@ -288,21 +320,43 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
           return
         }
         const [migrated, migratedState] = migrationResult
-        stateFromStorage = options.merge(
+        const nextState = options.merge(
           migratedState as S,
           get() ?? configResult,
         )
 
-        set(stateFromStorage as S, true)
         if (migrated) {
-          return setItem()
+          // Step 2 — a migrated snapshot is written at the current version
+          // BEFORE the migrated state is published. The chain waits for the
+          // write to settle: a quota error or any other write failure rejects
+          // the chain, so step 3 (publication) is skipped, the previous
+          // snapshot stays in storage and the baseline is not advanced.
+          // A synchronous throw from setItem propagates through this handler
+          // and is turned into the chain rejection by the thenable machinery.
+          const writeResult = writeSnapshot(nextState)
+          if (isPromiseLike(writeResult)) {
+            return writeResult.then(() => ({ nextState }))
+          }
+          return { nextState }
         }
+        return { nextState }
       })
-      .then(() => {
+      .then((prepared) => {
         // Abort if a newer hydration has started
         if (currentVersion !== hydrationVersion) {
           return
         }
+        // A stale/aborted previous step yields no prepared state.
+        if (!prepared) {
+          return
+        }
+        const nextState = (prepared as { nextState: S }).nextState
+
+        // Step 3 — the transaction succeeded (or no migration write was
+        // needed): publish the merged state exactly once.
+        stateFromStorage = nextState
+        set(nextState as S, true)
+
         postRehydrationCallback?.(get(), undefined)
 
         // It's possible that 'postRehydrationCallback' updated the state. To ensure
@@ -321,6 +375,10 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
           if (currentVersion !== hydrationVersion) {
             return
           }
+          // Migration or the migration write failed: the candidate state was
+          // never published, the old snapshot is retained in storage and the
+          // baseline keeps pointing at the last successful write. Report the
+          // error through the onRehydrateStorage completion callback.
           postRehydrationCallback?.(undefined, e)
         },
       )
@@ -342,6 +400,7 @@ const persistImpl: PersistImpl = (config, baseOptions) => (set, get, api) => {
       storage?.removeItem(options.name)
     },
     getOptions: () => options,
+    getBaseline: () => savedBaseline,
     rehydrate: () => {
       try {
         return Promise.resolve(hydrate())
