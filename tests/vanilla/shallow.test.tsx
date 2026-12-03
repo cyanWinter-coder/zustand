@@ -174,6 +174,46 @@ describe('shallow', () => {
   it('should work with undefined (#3204)', () => {
     expect(shallow({ a: undefined }, { b: 1 })).toBe(false)
   })
+
+  it('terminates on circular plain objects without infinite recursion', () => {
+    const a: Record<string, unknown> = { x: 1 }
+    a.self = a
+    const b: Record<string, unknown> = { x: 1 }
+    b.self = b
+
+    expect(shallow(a, b)).toBe(false)
+    expect(shallow(a, a)).toBe(true)
+  })
+
+  it('terminates on circular arrays and maps', () => {
+    const arrA: unknown[] = [1]
+    arrA.push(arrA)
+    const arrB: unknown[] = [1]
+    arrB.push(arrB)
+    expect(shallow(arrA, arrB)).toBe(false)
+
+    const mapA = new Map<unknown, unknown>()
+    mapA.set(mapA, 1)
+    const mapB = new Map<unknown, unknown>()
+    mapB.set(mapB, 1)
+    expect(shallow(mapA, mapB)).toBe(false)
+
+    const setA = new Set<unknown>()
+    setA.add(setA)
+    expect(shallow(setA, setA)).toBe(true)
+  })
+
+  it('terminates when an iterable never finishes', () => {
+    const infiniteIterable = (): Iterable<number> => ({
+      [Symbol.iterator]: function* () {
+        while (true) {
+          yield 1
+        }
+      },
+    })
+
+    expect(shallow(infiniteIterable(), infiniteIterable())).toBe(false)
+  })
 })
 
 describe('mixed cases', () => {

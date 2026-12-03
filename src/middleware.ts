@@ -15,3 +15,4 @@ export {
   type PersistOptions,
 } from './middleware/persist.ts'
 export { ssrSafe as unstable_ssrSafe } from './middleware/ssrSafe.ts'
+export { createSsrSafeStore as unstable_createSsrSafeStore } from './middleware/ssrSafeStore.tsx'
